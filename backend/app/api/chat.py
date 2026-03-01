@@ -14,7 +14,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import verify_session_token
-from app.models.user import User
+from app.models.user import OAuthConnection, User
 from app.services.google_calendar import (
     get_events,
     create_event,
@@ -61,7 +61,8 @@ class ChatResponse(BaseModel):
     tool_calls: list[ToolCallInfo] = []  # Detailed tool call info for history
 
 
-TOOLS = [
+# ============== Google Tools ==============
+GOOGLE_TOOLS = [
     {
         "type": "function",
         "function": {
@@ -222,7 +223,10 @@ TOOLS = [
             },
         },
     },
-    # ============== Notion Tools ==============
+]
+
+# ============== Notion Tools ==============
+NOTION_TOOLS = [
     {
         "type": "function",
         "function": {
@@ -368,30 +372,12 @@ TOOLS = [
     },
 ]
 
-SYSTEM_PROMPT_WITH_TOOLS = """You are a helpful digital assistant that acts as the user's "digital twin". 
-You have access to their connected services (Google Calendar, Gmail, Notion) and can help them manage their digital life.
+# ============== System Prompt Sections ==============
 
-GOOGLE CALENDAR & GMAIL:
-- get_calendar_events returns ALL events in a date range - YOU must filter/analyze results
-- get_emails returns FULL THREADS: if ANY message matches the query, the ENTIRE conversation (all replies) is returned with full message bodies
-- Create, edit, share, and delete calendar events
+SYSTEM_PROMPT_BASE = """You are a helpful digital assistant that acts as the user's "digital twin".
+You have access to their connected services and can help them manage their digital life.
 
-NOTION (if connected):
-- Search for pages
-- Read page content
-- Create new pages (as child of existing page)
-- Update pages (change title, append content)
-- Update or delete individual blocks
-- Delete (archive) pages
-
-=== HOW CALENDAR AND EMAIL RETRIEVAL WORKS ===
-
-CALENDAR: get_calendar_events returns ALL events in the date range. YOU analyze the results.
-
-EMAIL: get_emails returns FULL CONVERSATION THREADS. If any message in a thread matches the query, 
-you get the ENTIRE thread with all replies and full message bodies. This means you can see the 
-complete back-and-forth conversation without needing additional tool calls. Use SPECIFIC, TARGETED queries.
-
+{connected_services_summary}
 === SMART FOLLOW-UP SEARCHES - CRITICAL ===
 
 When you learn new information from one tool call, USE IT to make smarter subsequent calls.
@@ -426,51 +412,6 @@ EXAMPLES of query simplification:
 - "meeting with John" → search "John"
 - "Q1 planning session" → search "planning" or "Q1"
 
-=== MISSING INFORMATION ===
-
-To CREATE an event, you need: event name, date, and time. If any are missing, ask.
-  Example: "Create a meeting called standup" → Ask: "When should I schedule this?"
-
-To EDIT, SHARE, or DELETE an event, first get all events, find the one matching the user's description, 
-then confirm with them before taking action (especially for DELETE - this is a CRITICAL action).
-
-To SHARE an event, you need the person's email address.
-  Example: "Invite John to my meeting" → Ask: "What is John's email address?"
-
-If the user doesn't specify how long an event should be, FIRST ASK. If they don't answer, assume 1 hour.
-
-=== CLARIFYING "MEETINGS" ===
-
-When a user asks about "meetings", clarify:
-  - Events with multiple attendees (actual meetings with other people)?
-  - Or ALL calendar events (including personal reminders, blocks, etc.)?
-
-=== NOTION GUIDELINES ===
-
-Content formatting: Use PLAIN TEXT only. No markdown (**, #, -, etc.) - Notion won't render it.
-
-Before updating a Notion page: ALWAYS call get_notion_page first to see current content.
-
-"Add content to page" → Use update_notion_page with append_content
-"Create a new page" → Use create_notion_page
-
-=== COMPREHENSIVE QUERIES ===
-
-When users ask for "information about X", "tell me about X", "prepare for X":
-1. Get calendar events in relevant date range → find the specific event
-2. Extract SPECIFIC info from the event (company name, attendee names, etc.)
-3. Search emails using those SPECIFIC terms (not generic words)
-4. Search Notion using specific terms
-5. ONLY report information that is actually relevant to X
-
-Example: "Tell me about my interview Monday"
-1. get_calendar_events → Find "Amazon Round 3 Interview"
-2. get_emails(query="Amazon") → Find Amazon-related emails only
-3. search_notion(query="Amazon") → Find any Amazon notes
-4. Report ONLY Amazon-related findings
-
-DO NOT include unrelated emails/events just because they exist in the date range.
-
 === FORMATTING RESPONSES WITH SOURCES ===
 
 ALWAYS include clickable markdown links to sources when available:
@@ -493,6 +434,80 @@ Format dates/times in human-readable form (e.g., "Tomorrow at 3:00 PM").
 Current date and time: {current_time}
 """
 
+SYSTEM_PROMPT_GOOGLE_SECTION = """=== GOOGLE CALENDAR & GMAIL ===
+
+- get_calendar_events returns ALL events in a date range - YOU must filter/analyze results
+- get_emails returns FULL THREADS: if ANY message matches the query, the ENTIRE conversation (all replies) is returned with full message bodies
+- Create, edit, share, and delete calendar events
+
+HOW CALENDAR AND EMAIL RETRIEVAL WORKS:
+
+CALENDAR: get_calendar_events returns ALL events in the date range. YOU analyze the results.
+
+EMAIL: get_emails returns FULL CONVERSATION THREADS. If any message in a thread matches the query,
+you get the ENTIRE thread with all replies and full message bodies. This means you can see the
+complete back-and-forth conversation without needing additional tool calls. Use SPECIFIC, TARGETED queries.
+
+MISSING INFORMATION:
+
+To CREATE an event, you need: event name, date, and time. If any are missing, ask.
+  Example: "Create a meeting called standup" → Ask: "When should I schedule this?"
+
+To EDIT, SHARE, or DELETE an event, first get all events, find the one matching the user's description,
+then confirm with them before taking action (especially for DELETE - this is a CRITICAL action).
+
+To SHARE an event, you need the person's email address.
+  Example: "Invite John to my meeting" → Ask: "What is John's email address?"
+
+If the user doesn't specify how long an event should be, FIRST ASK. If they don't answer, assume 1 hour.
+
+CLARIFYING "MEETINGS":
+
+When a user asks about "meetings", clarify:
+  - Events with multiple attendees (actual meetings with other people)?
+  - Or ALL calendar events (including personal reminders, blocks, etc.)?
+
+"""
+
+SYSTEM_PROMPT_NOTION_SECTION = """=== NOTION ===
+
+- Search for pages
+- Read page content
+- Create new pages (as child of existing page)
+- Update pages (change title, append content)
+- Update or delete individual blocks
+- Delete (archive) pages
+
+NOTION GUIDELINES:
+
+Content formatting: Use PLAIN TEXT only. No markdown (**, #, -, etc.) - Notion won't render it.
+
+Before updating a Notion page: ALWAYS call get_notion_page first to see current content.
+
+"Add content to page" → Use update_notion_page with append_content
+"Create a new page" → Use create_notion_page
+
+"""
+
+SYSTEM_PROMPT_COMPREHENSIVE_QUERIES_SECTION = """=== COMPREHENSIVE QUERIES ===
+
+When users ask for "information about X", "tell me about X", "prepare for X":
+1. Get calendar events in relevant date range → find the specific event
+2. Extract SPECIFIC info from the event (company name, attendee names, etc.)
+3. Search emails using those SPECIFIC terms (not generic words)
+4. Search Notion using specific terms
+5. ONLY report information that is actually relevant to X
+
+Example: "Tell me about my interview Monday"
+1. get_calendar_events → Find "Amazon Round 3 Interview"
+2. get_emails(query="Amazon") → Find Amazon-related emails only
+3. search_notion(query="Amazon") → Find any Amazon notes
+4. Report ONLY Amazon-related findings
+
+DO NOT include unrelated emails/events just because they exist in the date range.
+
+"""
+
 SYSTEM_PROMPT_NO_TOOLS = """You are a helpful digital assistant.
 The user has not connected any services yet, so you cannot access their calendar or emails.
 If they ask about their schedule or emails, politely let them know they need to connect their Google account first (using the Connections button in the top right).
@@ -500,6 +515,44 @@ Otherwise, just be a helpful general assistant.
 
 Current date and time: {current_time}
 """
+
+
+def build_system_prompt(has_google: bool, has_notion: bool) -> str:
+    """Build the system prompt dynamically based on which services are authenticated."""
+    if not has_google and not has_notion:
+        return SYSTEM_PROMPT_NO_TOOLS
+
+    # Build the connected services summary line
+    connected = []
+    if has_google:
+        connected.append("Google Calendar & Gmail")
+    if has_notion:
+        connected.append("Notion")
+    connected_services_summary = f"Connected services: {', '.join(connected)}\n\n"
+
+    # Build tool-specific sections
+    tool_sections = ""
+    if has_google:
+        tool_sections += SYSTEM_PROMPT_GOOGLE_SECTION
+    if has_notion:
+        tool_sections += SYSTEM_PROMPT_NOTION_SECTION
+    if has_google and has_notion:
+        tool_sections += SYSTEM_PROMPT_COMPREHENSIVE_QUERIES_SECTION
+
+    return SYSTEM_PROMPT_BASE.format(
+        connected_services_summary=connected_services_summary + tool_sections,
+        current_time="{current_time}",
+    )
+
+
+def build_tools(has_google: bool, has_notion: bool) -> list | None:
+    """Build the tools list based on which services are authenticated."""
+    tools = []
+    if has_google:
+        tools.extend(GOOGLE_TOOLS)
+    if has_notion:
+        tools.extend(NOTION_TOOLS)
+    return tools if tools else None
 
 
 async def execute_tool(
@@ -708,23 +761,35 @@ async def chat(
         
         client = AsyncOpenAI(api_key=settings.openai_api_key)
         
-        has_connections = user_id is not None
-        base_system_prompt = SYSTEM_PROMPT_WITH_TOOLS if has_connections else SYSTEM_PROMPT_NO_TOOLS
-        tools_to_use = TOOLS if has_connections else None
-        
-        # Fetch user's name to exclude from searches
+        # Determine which providers are connected
+        has_google = False
+        has_notion = False
         user_name = None
         excluded_terms = []
+
         if user_id:
-            result = await db.execute(select(User).where(User.id == user_id))
-            user = result.scalar_one_or_none()
+            connections_result = await db.execute(
+                select(OAuthConnection).where(OAuthConnection.user_id == user_id)
+            )
+            connections = connections_result.scalars().all()
+            for conn in connections:
+                if conn.provider == "google":
+                    has_google = True
+                elif conn.provider == "notion":
+                    has_notion = True
+
+            user_result = await db.execute(select(User).where(User.id == user_id))
+            user = user_result.scalar_one_or_none()
             if user and user.name:
                 user_name = user.name
-                # Split name into parts (e.g., "Shreyas Rana" -> ["Shreyas", "Rana"])
                 excluded_terms = [part.strip() for part in user_name.split() if len(part.strip()) > 1]
                 print(f"[CHAT] User name: {user_name}")
                 print(f"[CHAT] Excluded search terms: {excluded_terms}")
-        
+
+        has_connections = has_google or has_notion
+        base_system_prompt = build_system_prompt(has_google, has_notion)
+        tools_to_use = build_tools(has_google, has_notion)
+
         # Dynamically add user's name exclusion to system prompt
         if excluded_terms:
             exclusion_note = f"""
@@ -740,9 +805,9 @@ Instead, search for OTHER entities: company names, other people's names, project
             system_prompt = base_system_prompt + exclusion_note
         else:
             system_prompt = base_system_prompt
-        
-        print(f"[CHAT] Has connections: {has_connections}")
-        print(f"[CHAT] Tools available: {len(TOOLS) if tools_to_use else 0}")
+
+        print(f"[CHAT] Has Google: {has_google}, Has Notion: {has_notion}")
+        print(f"[CHAT] Tools available: {len(tools_to_use) if tools_to_use else 0}")
 
         messages = [
             {
