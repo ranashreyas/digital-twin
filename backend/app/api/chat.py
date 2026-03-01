@@ -1,4 +1,9 @@
-"""Chat endpoint with LLM integration"""
+"""
+Chat endpoint with LLM integration.
+
+Handles message routing, tool execution, and conversation history reconstruction
+for the assistant's agentic loop.
+"""
 
 import json
 from datetime import datetime
@@ -14,7 +19,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import verify_session_token
-from app.models.user import User
+from app.models.user import OAuthConnection, User
 from app.services.google_calendar import (
     get_events,
     create_event,
@@ -61,7 +66,7 @@ class ChatResponse(BaseModel):
     tool_calls: list[ToolCallInfo] = []  # Detailed tool call info for history
 
 
-TOOLS = [
+TOOLS_GOOGLE = [
     {
         "type": "function",
         "function": {
@@ -222,7 +227,9 @@ TOOLS = [
             },
         },
     },
-    # ============== Notion Tools ==============
+]
+
+TOOLS_NOTION = [
     {
         "type": "function",
         "function": {
@@ -471,6 +478,11 @@ Example: "Tell me about my interview Monday"
 
 DO NOT include unrelated emails/events just because they exist in the date range.
 
+Example: if a user is asking a broad question about a schedule, and if you are seeing a clear pattern in Calendar events,
+it is worth aggregating that pattern and explaining to the user what the events in this schedule are and how often it recurs.
+And example scenario is if you notice there is a recurring meeting every week or every 3 days. Instead of mentioning each event individually,
+mention it happens every 3 day cycle.
+
 === FORMATTING RESPONSES WITH SOURCES ===
 
 ALWAYS include clickable markdown links to sources when available:
@@ -508,8 +520,9 @@ async def execute_tool(
     user_id: str,
     db: AsyncSession,
 ) -> str:
-    """Execute a tool call and return the result as a string"""
+    """Execute a tool call and return the result as a string."""
     try:
+        # ============== Google Tools ==============
         if tool_name == "get_calendar_events":
             events = await get_events(
                 user_id=user_id,
@@ -673,7 +686,7 @@ async def execute_tool(
 
 
 def get_optional_user_id(request: Request) -> str | None:
-    """Get user ID from session if present, otherwise return None"""
+    """Extract user ID from the session cookie, or return None if unauthenticated."""
     session_token = request.cookies.get("session")
     if not session_token:
         return None
@@ -708,10 +721,24 @@ async def chat(
         
         client = AsyncOpenAI(api_key=settings.openai_api_key)
         
-        has_connections = user_id is not None
-        base_system_prompt = SYSTEM_PROMPT_WITH_TOOLS if has_connections else SYSTEM_PROMPT_NO_TOOLS
-        tools_to_use = TOOLS if has_connections else None
         
+        tools_to_use = []
+
+        print(f"[CHAT] testing tools")
+        # async with get_db() as db:
+        print("[CHAT] connected db")
+        result = await db.execute(select(OAuthConnection).where(OAuthConnection.user_id == user_id))
+        oauth_connections = result.scalars().all()
+        for oauth_connection in oauth_connections:
+            print(f"[CHAT] OAuth connection: {oauth_connection.provider}")
+            if oauth_connection.provider == "google":
+                tools_to_use.extend(TOOLS_GOOGLE)
+            elif oauth_connection.provider == "notion":
+                tools_to_use.extend(TOOLS_NOTION)
+
+        has_connections = len(tools_to_use) > 0
+        base_system_prompt = SYSTEM_PROMPT_WITH_TOOLS if has_connections else SYSTEM_PROMPT_NO_TOOLS
+
         # Fetch user's name to exclude from searches
         user_name = None
         excluded_terms = []
@@ -742,7 +769,7 @@ Instead, search for OTHER entities: company names, other people's names, project
             system_prompt = base_system_prompt
         
         print(f"[CHAT] Has connections: {has_connections}")
-        print(f"[CHAT] Tools available: {len(TOOLS) if tools_to_use else 0}")
+        print(f"[CHAT] Tools available: {len(tools_to_use) if tools_to_use else 0}")
 
         messages = [
             {
